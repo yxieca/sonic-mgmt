@@ -524,7 +524,7 @@ def recover_on_sanity_check_failure(ptfhost, duthosts, failed_results, fanouthos
         logger.debug(f"{sanity_check_stage} sanity check after recovery results: \n%s" %
                      json.dumps(new_check_results, indent=4, default=fallback_serializer))
         new_failed_results = [result for result in new_check_results if result['failed']]
-    except (Exception, pytest.fail.Exception) as error:
+    except (Exception, pytest.fail.Exception, pytest.skip.Exception) as error:
         request.config.cache.set(sanity_failed_cache_key, True)
         add_custom_msg(request, f"{DUT_CHECK_NAMESPACE}.{recovery_failed_cache_key}", True)
         logger.error("Recovery of sanity check failed (%s); original failures: %s",
