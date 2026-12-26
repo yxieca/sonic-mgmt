@@ -226,20 +226,58 @@ class DUT:
     def __init__(self):
         self.started = False
         self.events = []
+        self.created_dirs = []
+        self.removed_dirs = []
+        self.mktemp_result = None
+        self.directory_stat = {"isdir": True, "islnk": False, "uid": 0, "mode": "0700"}
+        self.fail_copy = False
+        self.fail_kill = False
 
     def shell(self, command, **kwargs):
         self.events.append(command)
-        if "nohup" in command:
+        words = shlex.split(command)
+        if words[:3] == ["sudo", "sh", "-c"]:
+            require(len(words) == 4 and words[3].startswith("nohup "))
             self.started = True
             return {"rc": 0, "stdout": "12345"}
+        if command.startswith("sudo kill "):
+            if self.fail_kill:
+                raise RuntimeError("injected DUT kill failure")
+            self.started = False
         if "tpm2_pcrread" in command:
             return {"rc": 0, "stdout": "\n".join(f"{i}: 0x{'0' * 64}" for i in range(8))}
         return {"rc": 0, "stdout": "ok"}
 
-    def copy(self, src, dest, mode):
+    def command(self, argv, **kwargs):
+        self.events.append(("command", tuple(argv)))
+        if argv[:3] == ["sudo", "mktemp", "-d"]:
+            require(argv == ["sudo", "mktemp", "-d", "--", "/tmp/sonic-attestz-svc.XXXXXXXXXX"])
+            if self.mktemp_result is not None:
+                return self.mktemp_result
+            path = f"/tmp/sonic-attestz-svc.{len(self.created_dirs):010d}"
+            self.created_dirs.append(path)
+            return {"rc": 0, "stdout": path + "\n"}
+        if argv[:4] == ["sudo", "rm", "-rf", "--"]:
+            require(argv[4] in self.created_dirs, "Attempt to remove an unowned DUT directory")
+            self.removed_dirs.append(argv[4])
+            return {"rc": 0, "stdout": ""}
+        if argv[:4] == ["sudo", "chmod", "0700", "--"]:
+            require(any(argv[4] == path + "/sonic-attestz-agent" for path in self.created_dirs))
+            return {"rc": 0, "stdout": ""}
+        raise AssertionError(f"Unexpected DUT command: {argv}")
+
+    def stat(self, path, follow):
+        self.events.append(("stat", path, follow))
+        return {"stat": dict(self.directory_stat)}
+
+    def copy(self, src, dest, mode, owner, group):
         require(Path(src).exists())
         require(mode == "0600")
+        require((owner, group) == ("root", "root"))
+        require(str(Path(dest).parent) in self.created_dirs)
         self.events.append(("copy", src, dest))
+        if self.fail_copy:
+            raise RuntimeError("injected DUT copy failure")
 
 
 class ServiceLifecycleTests(unittest.TestCase):
@@ -529,6 +567,110 @@ class ServiceLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, "rc=124"):
             fixture.close()
         self.assertFalse(Path(env["workdir"]).exists())
+
+    def test_dut_staging_unique_across_fixture_runs(self):
+        paths = []
+        for _ in range(2):
+            fixture = self.fixture()
+            env = next(fixture)
+            paths.append(env["agent_dir"])
+            self.assertEqual(self.dut.created_dirs, paths)
+            self.assertEqual(self.dut.removed_dirs, paths[:-1])
+            fixture.close()
+            self.assertEqual(self.dut.removed_dirs, paths)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertTrue(self.vm.exists)
+
+    def test_dut_staging_paths_permissions_and_quoted_startup(self):
+        self.dut.hostname = "dut' ; $HOME $(not-a-command)"
+        fixture = self.fixture()
+        env = next(fixture)
+        path = env["agent_dir"]
+        commands = [event[1] for event in self.dut.events if isinstance(event, tuple) and event[0] == "command"]
+        self.assertEqual(commands[0], ("sudo", "mktemp", "-d", "--", "/tmp/sonic-attestz-svc.XXXXXXXXXX"))
+        self.assertIn(("stat", path, False), self.dut.events)
+        self.assertEqual(self.dut.directory_stat, {"isdir": True, "islnk": False, "uid": 0, "mode": "0700"})
+        self.assertEqual([event[2] for event in self.dut.events if isinstance(event, tuple) and event[0] == "copy"],
+                         [f"{path}/{name}" for name in
+                          ("sonic-attestz-agent", "ownerca.crt", "vendorca.crt", "vendorca.key")])
+        self.assertIn(("sudo", "chmod", "0700", "--", path + "/sonic-attestz-agent"), commands)
+        starts = [shlex.split(event) for event in self.dut.events
+                  if isinstance(event, str) and shlex.split(event)[:3] == ["sudo", "sh", "-c"]]
+        self.assertEqual(len(starts), 1)
+        agent, redirect = starts[0][3].split(" >", 1)
+        self.assertEqual(shlex.split(agent), [
+            "nohup", path + "/sonic-attestz-agent", "--listen=0.0.0.0:4321", "--tpm_path=/dev/tpmrm0",
+            "--owner_ca_cert=" + path + "/ownerca.crt", "--vendor_ca_cert=" + path + "/vendorca.crt",
+            "--vendor_ca_key=" + path + "/vendorca.key", "--card_serial=" + self.dut.hostname,
+            "--san_ips=127.0.0.1," + self.dut.mgmt_ip, "--san_dns=localhost," + self.dut.hostname,
+            "--iak_hash_algo=SHA256", "--alsologtostderr",
+            "--eventlog_path=/sys/kernel/security/tpm0/binary_bios_measurements",
+        ])
+        self.assertEqual(redirect, shlex.quote(path + "/agent.log") + " 2>&1 < /dev/null & echo $!")
+        self.assertFalse(self.dut.removed_dirs)
+        fixture.close()
+        self.assertEqual(self.dut.removed_dirs, [path])
+        self.assertIn(("command", ("sudo", "rm", "-rf", "--", path)), self.dut.events)
+
+    def test_dut_directory_creation_failure_never_cleans_unowned_path(self):
+        self.dut.mktemp_result = {"rc": 1, "stdout": "/tmp/sonic-attestz-svc.attacker00\n"}
+        with self.assertRaisesRegex(AssertionError, "Failed to create private DUT"):
+            next(self.fixture())
+        self.assertFalse(self.dut.created_dirs)
+        self.assertFalse(self.dut.removed_dirs)
+        self.assertFalse(any(isinstance(e, tuple) and e[0] in ("stat", "copy") for e in self.dut.events))
+        self.assertFalse(self.dut.started)
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+        self.assertTrue(self.vm.exists)
+
+    def test_dut_invalid_mktemp_identity_never_stages_or_cleans(self):
+        for path in ("/tmp/sonic-attestz-svc-test", "/", "relative", "/tmp/sonic-attestz-svc.123456789/",
+                     "/tmp/sonic-attestz-svc.1234567890/../victim", "/tmp/sonic-attestz-svc.12345;6789",
+                     "/tmp/sonic-attestz-svc.1234567890\n/tmp/other"):
+            with self.subTest(path=path):
+                self.dut.mktemp_result = {"rc": 0, "stdout": path}
+                with self.assertRaisesRegex(AssertionError, "single expected private directory"):
+                    next(self.fixture())
+                self.assertFalse(self.dut.removed_dirs)
+                self.assertFalse(any(isinstance(e, tuple) and e[0] in ("stat", "copy") for e in self.dut.events))
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_dut_directory_requires_root_private_nonsymlink_identity(self):
+        for invalid in ({"uid": 1000}, {"mode": "0777"}, {"islnk": True}, {"isdir": False}):
+            with self.subTest(invalid=invalid):
+                self.dut.directory_stat = dict(isdir=True, islnk=False, uid=0, mode="0700")
+                self.dut.directory_stat.update(invalid)
+                with self.assertRaisesRegex(AssertionError, "nonsymlink root-owned mode-0700"):
+                    next(self.fixture())
+                self.assertFalse(self.dut.removed_dirs)
+                self.assertFalse(any(isinstance(e, tuple) and e[0] == "copy" for e in self.dut.events))
+                self.assertFalse(self.dut.started)
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+
+    def test_dut_copy_failure_cleans_only_successfully_created_directory(self):
+        self.dut.fail_copy = True
+        with self.assertRaisesRegex(RuntimeError, "injected DUT copy failure"):
+            next(self.fixture())
+        self.assertEqual(len(self.dut.created_dirs), 1)
+        self.assertEqual(self.dut.removed_dirs, self.dut.created_dirs)
+        self.assertFalse(self.dut.started)
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse(list(self.vm.root.glob("vmhost-transfer-*")))
+        self.assertTrue(self.vm.exists)
+
+    def test_dut_kill_failure_still_cleans_own_directory_and_restores_manifest(self):
+        fixture = self.fixture()
+        env = next(fixture)
+        self.dut.fail_kill = True
+        with self.assertRaisesRegex(RuntimeError, "injected DUT kill failure"):
+            fixture.close()
+        self.assertEqual(self.dut.removed_dirs, [env["agent_dir"]])
+        self.assertEqual(self.vm.manifest.read_bytes(), self.vm.original)
+        self.assertFalse(Path(env["workdir"]).exists())
+        self.assertFalse(Path(env["remote_workdir"]).exists())
+        self.assertTrue(self.vm.exists)
 
     def test_role_private_owned_directory_and_identity_bound_readiness(self):
         tasks = yaml.safe_load(ROLE.read_text())

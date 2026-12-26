@@ -67,7 +67,7 @@ CONTROL_CARD_ROLE_ACTIVE = 1
 GRPC_STATUS_OK = 0
 GRPC_STATUS_FAILED_PRECONDITION = 9
 PCR_INDICES = list(range(8))
-REMOTE_AGENT_DIR = "/tmp/sonic-attestz-svc-test"
+DUT_AGENT_DIR_PREFIX = "/tmp/sonic-attestz-svc."
 EVENTLOG_PATH = "/sys/kernel/security/tpm0/binary_bios_measurements"
 CONTAINER_DATA_DIR = "/var/lib/sonic-attestz"
 
@@ -479,6 +479,34 @@ def _tamper_pcr_zero(pcrs):
     return tampered
 
 
+def _create_dut_agent_dir(duthost):
+    """Create, then validate a private root-owned directory before claiming it.
+
+    Never remove a guessed path after failed/ambiguous creation. If creation's
+    result or subsequent stat is unavailable, the owner must reconcile any
+    orphan directory; no credentials have been staged there yet.
+    """
+    result = duthost.command(
+        argv=["sudo", "mktemp", "-d", "--", DUT_AGENT_DIR_PREFIX + "XXXXXXXXXX"],
+        module_ignore_errors=True,
+    )
+    pytest_assert(result["rc"] == 0, "Failed to create private DUT agent directory")
+    path = result["stdout"].strip()
+    suffix = path[len(DUT_AGENT_DIR_PREFIX):]
+    pytest_assert(
+        path.startswith(DUT_AGENT_DIR_PREFIX) and len(suffix) == 10
+        and suffix.isascii() and suffix.isalnum(),
+        "DUT mktemp did not return a single expected private directory path",
+    )
+    info = duthost.stat(path=path, follow=False)["stat"]
+    pytest_assert(
+        info.get("isdir", False) and not info.get("islnk", False)
+        and info.get("uid") == 0 and info.get("mode") == "0700",
+        "DUT agent directory must be a nonsymlink root-owned mode-0700 directory",
+    )
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Module fixture: service container + DUT agent + initial enrollment
 # ---------------------------------------------------------------------------
@@ -583,18 +611,19 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             _fetch_container_file(vmhost, container_name, source, remote_workdir, workdir, fname)
         os.chmod(os.path.join(workdir, "sonic-attestz-agent"), 0o700)
 
+        # mktemp runs as root; do not claim/delete any path until creation and
+        # returned identity validation succeed. Never clear a shared fixed path.
+        agent_dir = _create_dut_agent_dir(duthost)
+
         def _cleanup_agent():
             try:
                 if agent_pid and agent_pid.isdigit():
                     duthost.shell(f"sudo kill {agent_pid} 2>/dev/null || true", module_ignore_errors=True)
             finally:
-                duthost.shell(f"sudo rm -rf {REMOTE_AGENT_DIR}", module_ignore_errors=True)
+                duthost.command(argv=["sudo", "rm", "-rf", "--", agent_dir], module_ignore_errors=True)
 
         cleanup.callback(_cleanup_agent)
-        # Stage sonic-attestz-agent on the DUT.
-        duthost.shell(
-            f"sudo rm -rf {REMOTE_AGENT_DIR} && mkdir -m 0700 -p {REMOTE_AGENT_DIR}"
-        )
+        # Stage only inside this invocation's validated private directory.
         for fname in (
             "sonic-attestz-agent",
             "ownerca.crt",
@@ -603,10 +632,12 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
         ):
             duthost.copy(
                 src=os.path.join(workdir, fname),
-                dest=f"{REMOTE_AGENT_DIR}/{fname}",
+                dest=f"{agent_dir}/{fname}",
                 mode="0600",
+                owner="root",
+                group="root",
             )
-        duthost.shell(f"chmod 0700 {REMOTE_AGENT_DIR}/sonic-attestz-agent")
+        duthost.command(argv=["sudo", "chmod", "0700", "--", f"{agent_dir}/sonic-attestz-agent"])
 
         ev_check = duthost.shell(
             f"sudo test -r {EVENTLOG_PATH} && echo ok",
@@ -614,26 +645,30 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
         )
         has_eventlog = ev_check["rc"] == 0 and "ok" in ev_check["stdout"]
 
-        agent_cmd = (
-            f"{REMOTE_AGENT_DIR}/sonic-attestz-agent "
-            f"--listen=0.0.0.0:{DEFAULT_DUT_PORT} "
-            f"--tpm_path=/dev/tpmrm0 "
-            f"--owner_ca_cert={REMOTE_AGENT_DIR}/ownerca.crt "
-            f"--vendor_ca_cert={REMOTE_AGENT_DIR}/vendorca.crt "
-            f"--vendor_ca_key={REMOTE_AGENT_DIR}/vendorca.key "
-            f"--card_serial={shlex.quote(dut_hostname)} "
-            f"--san_ips=127.0.0.1,{shlex.quote(dut_ip)} "
-            f"--san_dns=localhost,{shlex.quote(dut_hostname)} "
-            f"--iak_hash_algo={shlex.quote(DEFAULT_HASH_ALGO)} "
-            f"--alsologtostderr"
-        )
+        agent_argv = [
+            f"{agent_dir}/sonic-attestz-agent",
+            f"--listen=0.0.0.0:{DEFAULT_DUT_PORT}",
+            "--tpm_path=/dev/tpmrm0",
+            f"--owner_ca_cert={agent_dir}/ownerca.crt",
+            f"--vendor_ca_cert={agent_dir}/vendorca.crt",
+            f"--vendor_ca_key={agent_dir}/vendorca.key",
+            f"--card_serial={dut_hostname}",
+            f"--san_ips=127.0.0.1,{dut_ip}",
+            f"--san_dns=localhost,{dut_hostname}",
+            f"--iak_hash_algo={DEFAULT_HASH_ALGO}",
+            "--alsologtostderr",
+        ]
         if has_eventlog:
-            agent_cmd += f" --eventlog_path={EVENTLOG_PATH}"
+            agent_argv.append(f"--eventlog_path={EVENTLOG_PATH}")
 
-        start_res = duthost.shell(
-            f"sudo sh -c 'nohup {agent_cmd} >{REMOTE_AGENT_DIR}/agent.log "
-            "2>&1 < /dev/null & echo $!'"
+        # Quote the agent argv and redirection for the root shell, then quote
+        # the entire script for the outer shell. Use the shell module so command
+        # module argument-variable expansion cannot rewrite literal data.
+        start_script = (
+            f"nohup {shlex.join(agent_argv)} >{shlex.quote(agent_dir + '/agent.log')} "
+            "2>&1 < /dev/null & echo $!"
         )
+        start_res = duthost.shell(shlex.join(["sudo", "sh", "-c", start_script]))
         agent_pid = start_res["stdout"].strip()
         pytest_assert(
             agent_pid.isdigit(),
@@ -668,6 +703,7 @@ def attestz_service_env(duthosts, rand_one_dut_hostname, tbinfo, vmhost):
             "attestz_addr": attestz_addr,
             "workdir": workdir,
             "remote_workdir": remote_workdir,
+            "agent_dir": agent_dir,
             "vmhost": vmhost,
             "manifest_recovery": manifest_recovery,
             "hash_algo": DEFAULT_HASH_ALGO,

@@ -84,6 +84,25 @@ are private and normally removed by fixture cleanup (vmhost staging is retained
 on indeterminate timeouts); private keys are transferred with
 mode 0600. The reused container remains running.
 
+DUT agent staging uses a fresh `sudo mktemp -d --
+/tmp/sonic-attestz-svc.XXXXXXXXXX` directory per invocation, never deletion and
+recreation of a shared fixed pathname. Before staging or registering cleanup,
+the fixture validates the returned path and verifies a nonsymlink root-owned
+mode-0700 directory. Binary/certificate/key copies are root-owned mode 0600;
+the agent binary becomes 0700. All file destinations, agent arguments, log output
+and cleanup use that returned path. The background-start script quotes arguments
+and redirection for its root shell and quotes that script for the outer shell.
+Cleanup is registered only after successful creation and identity validation and
+removes only this invocation's directory, including after later setup failure.
+An ambiguous creation result or failed identity check does not authorize removal
+of a guessed/unverified path; the owner may need to reconcile an orphan before
+retrying. No credentials have been copied to that unverified path. This assumes
+a normally root-owned sticky `/tmp`, trusted DUT utilities/Ansible transport,
+and no competing privileged writer replacing the verified directory. It does
+not serialize DUT agent ports or protect against root-level interference.
+The newly authored staging regression cases have not been executed for this
+revision; the source risk was not reproduced as a live exploit.
+
 Both tests require complete PCR[0..7] readings; missing/empty/malformed readings
 fail rather than skip. The negative test flips a bit in the live PCR[0] digest,
 including for an all-zero PCR, and expects `FAILED_PRECONDITION` with
